@@ -1,1 +1,16 @@
 /target
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local data
+*.sqlite
+*.sqlite-journal
+
+# Historical leftovers
+.replit
+attached_assets/
