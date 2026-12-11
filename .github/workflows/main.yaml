@@ -40,6 +40,11 @@ jobs:
   lint:
     name: Lint & audit (ubuntu)
     runs-on: ubuntu-latest
+    # `rustsec/audit-check` publishes its result as a check run, which the
+    # workflow-level `contents: write` does not cover.
+    permissions:
+      contents: read
+      checks: write
 
     steps:
       - name: Checkout source

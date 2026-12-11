@@ -4,7 +4,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::Config;
@@ -65,9 +65,25 @@ impl Database {
     }
 
     pub fn new_with_options(config: Config, run_auto_clean: bool) -> Result<Self> {
-        let db_path = dirs::data_dir()
+        Self::open_at(Self::default_path()?, config, run_auto_clean)
+    }
+
+    /// Where the database lives for the current user.
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(dirs::data_dir()
             .context("Failed to find user's data directory")?
-            .join("xneo/db.sqlite");
+            .join("xneo/db.sqlite"))
+    }
+
+    /// Opens (creating and migrating as needed) the database at an explicit
+    /// path. Tests use this so they never touch the user's real database —
+    /// `dirs::data_dir()` ignores `XDG_DATA_HOME` on macOS and Windows.
+    pub fn open_at(
+        db_path: impl AsRef<Path>,
+        config: Config,
+        run_auto_clean: bool,
+    ) -> Result<Self> {
+        let db_path = db_path.as_ref();
 
         if let Some(parent_dir) = db_path.parent() {
             std::fs::create_dir_all(parent_dir).with_context(|| {
@@ -75,7 +91,7 @@ impl Database {
             })?;
         }
 
-        let conn = Connection::open(&db_path)
+        let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open or create database at {:?}", db_path))?;
 
         // Every prompt in every open terminal fires an `xneo add`, so writes
@@ -179,13 +195,26 @@ impl Database {
         let keyword = keywords.join(" ");
         let mut matches = Vec::new();
 
-        // 1. Exact match (full path, trailing segment, or joined path segments)
-        let trailing_keyword = format!("/{}", keyword);
-        let trailing_joined = format!("/{}", keywords.join("/"));
+        // 1. Exact match (full path, trailing segment, or joined path segments).
+        // Windows paths use `\\`, so both separators are accepted there.
+        let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let suffixes = |segment: &str| -> Vec<String> {
+            separators
+                .iter()
+                .map(|separator| format!("{separator}{segment}"))
+                .collect()
+        };
+        let keyword_suffixes = suffixes(&keyword);
+        let joined_suffixes = suffixes(&keywords.join("/"));
         for entry in &all_entries {
             let is_exact = entry.path == keyword
-                || entry.path.ends_with(&trailing_keyword)
-                || (keywords.len() > 1 && entry.path.ends_with(&trailing_joined));
+                || keyword_suffixes
+                    .iter()
+                    .any(|suffix| entry.path.ends_with(suffix.as_str()))
+                || (keywords.len() > 1
+                    && joined_suffixes
+                        .iter()
+                        .any(|suffix| entry.path.ends_with(suffix.as_str())));
             if is_exact {
                 matches.push(entry.clone());
             }
@@ -213,12 +242,16 @@ impl Database {
 
             for ancestor_path in dir_matches {
                 // Prefer the directory itself, otherwise the shallowest tracked
-                // directory below it. A bare `starts_with` would also accept
-                // siblings such as `/proj2`, hence the explicit separator.
-                let prefix = format!("{}/", ancestor_path);
+                // directory below it. `strip_prefix` compares whole components,
+                // so `/proj2` is not treated as living inside `/proj`.
                 let best = all_entries
                     .iter()
-                    .filter(|entry| entry.path == ancestor_path || entry.path.starts_with(&prefix))
+                    .filter(|entry| {
+                        entry.path == ancestor_path
+                            || Path::new(&entry.path)
+                                .strip_prefix(&ancestor_path)
+                                .is_ok_and(|rest| !rest.as_os_str().is_empty())
+                    })
                     .min_by_key(|entry| entry.path.len());
 
                 if let Some(entry) = best {

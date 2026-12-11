@@ -38,22 +38,12 @@ pub const DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
 
-    /// `XDG_DATA_HOME` is process-global, so tests that repoint it at their own
-    /// temp directory must not run concurrently.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Opens the database inside `dir` by pointing `XDG_DATA_HOME` at it.
+    /// Every test opens its own database file, so the suite never touches the
+    /// user's real database (which `XDG_DATA_HOME` cannot redirect on macOS and
+    /// Windows) and the tests can run fully in parallel.
     fn database_in(dir: &TestTempDir) -> anyhow::Result<Database> {
-        std::env::set_var("XDG_DATA_HOME", dir.path());
-        Database::new(Config::default())
+        Database::open_at(dir.path().join("db.sqlite"), Config::default(), true)
     }
 
     /// Self-cleaning temporary directory, so tests need no extra dev-dependency.
@@ -94,13 +84,14 @@ mod tests {
 
     #[test]
     fn test_database_operations() -> anyhow::Result<()> {
-        let _guard = lock_env();
         let temp_dir = TestTempDir::new()?;
         let mut db = database_in(&temp_dir)?;
 
         // Test adding directories
-        let test_path = "/tmp/test/project";
-        db.add(test_path)?;
+        let test_dir = temp_dir.path().join("project");
+        std::fs::create_dir_all(&test_dir)?;
+        let test_path = test_dir.to_string_lossy().into_owned();
+        db.add(&test_path)?;
 
         // Test querying
         let results = db.query(&["project".to_string()])?;
@@ -108,9 +99,9 @@ mod tests {
         assert_eq!(results[0].path, test_path);
 
         // Test bookmarks
-        db.add_bookmark("test", test_path)?;
+        db.add_bookmark("test", &test_path)?;
         let bookmark_path = db.get_bookmark("test")?;
-        assert_eq!(bookmark_path, Some(test_path.to_string()));
+        assert_eq!(bookmark_path, Some(test_path));
 
         // Test stats
         let stats = db.get_stats()?;
@@ -157,7 +148,6 @@ mod tests {
 
     #[test]
     fn test_multi_keyword_remove_and_import() -> anyhow::Result<()> {
-        let _guard = lock_env();
         let temp_dir = TestTempDir::new()?;
         let mut db = database_in(&temp_dir)?;
 
@@ -193,7 +183,6 @@ mod tests {
     /// deep child picked by visit count instead of the shallowest one.
     #[test]
     fn test_named_directory_match_is_not_a_prefix_match() -> anyhow::Result<()> {
-        let _guard = lock_env();
         let temp_dir = TestTempDir::new()?;
         let mut db = database_in(&temp_dir)?;
 
@@ -222,7 +211,6 @@ mod tests {
 
     #[test]
     fn test_paths_are_normalised_before_storage() -> anyhow::Result<()> {
-        let _guard = lock_env();
         let temp_dir = TestTempDir::new()?;
         let mut db = database_in(&temp_dir)?;
 
@@ -253,7 +241,6 @@ mod tests {
     /// place, keeping its rows, and stamped with the current version.
     #[test]
     fn test_legacy_database_is_migrated() -> anyhow::Result<()> {
-        let _guard = lock_env();
         let temp_dir = TestTempDir::new()?;
         let db_dir = temp_dir.path().join("xneo");
         std::fs::create_dir_all(&db_dir)?;
@@ -276,8 +263,7 @@ mod tests {
             assert_eq!(version, 0, "pre-versioning database expected");
         }
 
-        std::env::set_var("XDG_DATA_HOME", temp_dir.path());
-        let db = Database::new(Config::default())?;
+        let db = Database::open_at(&db_path, Config::default(), true)?;
 
         assert!(
             db.list_all()?.iter().any(|e| e.path == "/legacy/kept"),
