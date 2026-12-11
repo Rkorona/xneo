@@ -16,9 +16,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 shellexpand = "3.1"
-home = "0.5"
 rusqlite = { version = "0.40", features = ["bundled", "chrono"] }
-regex = "1"
 fuzzy-matcher = "0.3"
 colored = "3.1"
 indicatif = "0.18"
@@ -28,3 +26,6 @@ globset = "0.4"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

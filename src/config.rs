@@ -129,4 +129,3 @@ impl Config {
         self.compiled_ignores.is_match(Path::new(path))
     }
 }
-

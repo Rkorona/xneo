@@ -5,6 +5,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::config::Config;
 
@@ -35,8 +36,35 @@ pub struct Database {
     config: Config,
 }
 
+/// Lexically normalises a path without touching the filesystem: collapses
+/// repeated separators and `.`, and resolves `..` the way `cd` does. Symlinks
+/// are deliberately left alone, so a directory keeps the name the user sees.
+fn normalize_path(path: &str) -> String {
+    let mut normalized = std::path::PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            // `pop` is a no-op at the root, so `/..` stays `/`.
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
 impl Database {
+    /// Bump this when the schema changes, then add the matching step to
+    /// [`Database::migrate`].
+    pub(crate) const SCHEMA_VERSION: i64 = 1;
+
+    #[allow(dead_code)]
     pub fn new(config: Config) -> Result<Self> {
+        Self::new_with_options(config, true)
+    }
+
+    pub fn new_with_options(config: Config, run_auto_clean: bool) -> Result<Self> {
         let db_path = dirs::data_dir()
             .context("Failed to find user's data directory")?
             .join("xneo/db.sqlite");
@@ -50,49 +78,58 @@ impl Database {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open or create database at {:?}", db_path))?;
 
-        // Create dirs table
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS dirs (
-                path        TEXT PRIMARY KEY,
-                last_access INTEGER NOT NULL,
-                visits_total INTEGER NOT NULL
-            )",
-            [],
-        )?;
+        // Every prompt in every open terminal fires an `xneo add`, so writes
+        // collide; the default 200ms timeout drops records under load.
+        conn.busy_timeout(Duration::from_millis(3000))?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
 
-        // Create bookmarks table
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS bookmarks (
-                name        TEXT PRIMARY KEY,
-                path        TEXT NOT NULL
-            )",
-            [],
-        )?;
-
-        // Create indices to improve query performance
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_dirs_visits ON dirs(visits_total DESC)",
-            [],
-        )?;
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_dirs_access ON dirs(last_access DESC)",
-            [],
-        )?;
+        Self::migrate(&conn)?;
 
         let mut db = Database { conn, config };
 
-        // Auto-clean stale entries on startup
-        if db.config.auto_clean_on_startup {
+        // Auto-clean stale entries on startup when enabled
+        if run_auto_clean && db.config.auto_clean_on_startup {
             let _ = db.auto_clean();
         }
 
         Ok(db)
     }
 
+    /// Brings an existing database up to [`Database::SCHEMA_VERSION`].
+    /// `PRAGMA user_version` is only raised once the step has succeeded, so a
+    /// failed migration is retried on the next run instead of being skipped.
+    fn migrate(conn: &Connection) -> Result<()> {
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current >= Self::SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        // v0 -> v1: the initial schema. `IF NOT EXISTS` also picks up databases
+        // created before versioning existed.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dirs (
+                path         TEXT PRIMARY KEY,
+                last_access  INTEGER NOT NULL,
+                visits_total INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                name TEXT PRIMARY KEY,
+                path TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dirs_visits ON dirs(visits_total DESC);
+            CREATE INDEX IF NOT EXISTS idx_dirs_access ON dirs(last_access DESC);",
+        )?;
+
+        conn.pragma_update(None, "user_version", Self::SCHEMA_VERSION)?;
+        Ok(())
+    }
+
     pub fn add(&mut self, path: &str) -> Result<()> {
+        let path = normalize_path(path);
+
         // Check if this path should be ignored
-        if self.config.is_ignored(path) {
+        if self.config.is_ignored(&path) {
             return Ok(());
         }
 
@@ -121,12 +158,13 @@ impl Database {
             "SELECT path, last_access, visits_total FROM dirs ORDER BY visits_total DESC",
         )?;
 
+        let now = Utc::now();
         let all_entries: Vec<DirEntry> = stmt
             .query_map([], |row| {
                 let path: String = row.get(0)?;
                 let last_access: DateTime<Utc> = row.get(1)?;
                 let visits: u32 = row.get(2)?;
-                let rank = self.calculate_rank(visits, &last_access, &Utc::now());
+                let rank = self.calculate_rank(visits, &last_access, &now);
 
                 Ok(DirEntry {
                     path,
@@ -141,40 +179,63 @@ impl Database {
         let keyword = keywords.join(" ");
         let mut matches = Vec::new();
 
-        // 1. Exact match
+        // 1. Exact match (full path, trailing segment, or joined path segments)
+        let trailing_keyword = format!("/{}", keyword);
+        let trailing_joined = format!("/{}", keywords.join("/"));
         for entry in &all_entries {
-            if entry.path == keyword || entry.path.ends_with(&format!("/{}", keyword)) {
+            let is_exact = entry.path == keyword
+                || entry.path.ends_with(&trailing_keyword)
+                || (keywords.len() > 1 && entry.path.ends_with(&trailing_joined));
+            if is_exact {
                 matches.push(entry.clone());
             }
         }
 
         if !matches.is_empty() {
-            matches.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap());
+            matches.sort_by(|a, b| b.rank.total_cmp(&a.rank));
             return Ok(matches);
         }
 
-        // 2. Exact directory name match
-        let mut dir_matches = HashSet::new();
-        for entry in &all_entries {
-            for ancestor in Path::new(&entry.path).ancestors() {
-                if let Some(dir_name) = ancestor.file_name().and_then(|s| s.to_str()) {
-                    if dir_name == keyword {
-                        if let Some(ancestor_str) = ancestor.to_str() {
-                            dir_matches.insert(ancestor_str.to_string());
+        // 2. Exact directory name / ordered segment match
+        if keywords.len() == 1 {
+            let mut dir_matches = HashSet::new();
+            for entry in &all_entries {
+                for ancestor in Path::new(&entry.path).ancestors() {
+                    if let Some(dir_name) = ancestor.file_name().and_then(|s| s.to_str()) {
+                        if dir_name == keyword {
+                            if let Some(ancestor_str) = ancestor.to_str() {
+                                dir_matches.insert(ancestor_str.to_string());
+                            }
                         }
                     }
                 }
             }
-        }
 
-        for path in dir_matches {
-            if let Some(entry) = all_entries.iter().find(|e| e.path.starts_with(&path)) {
-                matches.push(entry.clone());
+            for ancestor_path in dir_matches {
+                // Prefer the directory itself, otherwise the shallowest tracked
+                // directory below it. A bare `starts_with` would also accept
+                // siblings such as `/proj2`, hence the explicit separator.
+                let prefix = format!("{}/", ancestor_path);
+                let best = all_entries
+                    .iter()
+                    .filter(|entry| entry.path == ancestor_path || entry.path.starts_with(&prefix))
+                    .min_by_key(|entry| entry.path.len());
+
+                if let Some(entry) = best {
+                    matches.push(entry.clone());
+                }
+            }
+        } else {
+            let lower_keywords: Vec<String> = keywords.iter().map(|k| k.to_lowercase()).collect();
+            for entry in &all_entries {
+                if Self::matches_segments_in_order(&entry.path, &lower_keywords) {
+                    matches.push(entry.clone());
+                }
             }
         }
 
         if !matches.is_empty() {
-            matches.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap());
+            matches.sort_by(|a, b| b.rank.total_cmp(&a.rank));
             return Ok(matches);
         }
 
@@ -184,33 +245,139 @@ impl Database {
             let mut fuzzy_matches = Vec::new();
 
             for entry in &all_entries {
-                if let Some(score) = matcher.fuzzy_match(&entry.path, &keyword) {
-                    let combined_score = (score as f64) * entry.rank;
+                // Every keyword must match; scores are summed so multi-keyword
+                // queries rank by overall closeness rather than one word.
+                let mut total_score: i64 = 0;
+                let mut all_matched = true;
+                for kw in keywords {
+                    match matcher.fuzzy_match(&entry.path, kw) {
+                        Some(score) => total_score += score,
+                        None => {
+                            all_matched = false;
+                            break;
+                        }
+                    }
+                }
+                if all_matched {
+                    let combined_score = (total_score as f64) * entry.rank;
                     fuzzy_matches.push((entry.clone(), combined_score));
                 }
             }
 
-            fuzzy_matches.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            fuzzy_matches.sort_by(|a, b| b.1.total_cmp(&a.1));
             matches = fuzzy_matches.into_iter().map(|(entry, _)| entry).collect();
         }
 
-        // 4. Substring match (as a fallback)
+        // 4. Ordered substring match (as a fallback)
         if matches.is_empty() {
+            let lower_keywords: Vec<String> = keywords.iter().map(|k| k.to_lowercase()).collect();
             for entry in &all_entries {
-                if entry.path.to_lowercase().contains(&keyword.to_lowercase()) {
+                let lower_path = entry.path.to_lowercase();
+                let mut search_from = 0;
+                let mut all_found = true;
+                for kw in &lower_keywords {
+                    if let Some(pos) = lower_path[search_from..].find(kw.as_str()) {
+                        search_from += pos + kw.len();
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                if all_found {
                     matches.push(entry.clone());
                 }
             }
-            matches.sort_by(|a, b| b.rank.partial_cmp(&a.rank).unwrap());
+            matches.sort_by(|a, b| b.rank.total_cmp(&a.rank));
         }
 
         Ok(matches.into_iter().take(20).collect()) // Limit the number of results
     }
 
+    fn matches_segments_in_order(path: &str, lower_keywords: &[String]) -> bool {
+        let components: Vec<String> = Path::new(path)
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_lowercase()))
+            .collect();
+
+        // Each keyword must match a component at or after the previous match.
+        let mut remaining = components.iter();
+        lower_keywords
+            .iter()
+            .all(|kw| remaining.any(|component| component.contains(kw.as_str())))
+    }
+
+    pub fn list_all(&self) -> Result<Vec<DirEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, last_access, visits_total FROM dirs ORDER BY visits_total DESC",
+        )?;
+
+        let now = Utc::now();
+        let mut entries: Vec<DirEntry> = stmt
+            .query_map([], |row| {
+                let path: String = row.get(0)?;
+                let last_access: DateTime<Utc> = row.get(1)?;
+                let visits: u32 = row.get(2)?;
+                let rank = self.calculate_rank(visits, &last_access, &now);
+
+                Ok(DirEntry {
+                    path,
+                    last_access,
+                    visits,
+                    rank,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        entries.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+        Ok(entries)
+    }
+
+    pub fn remove(&mut self, path: &str) -> Result<bool> {
+        let path = normalize_path(path);
+        let changes = self
+            .conn
+            .execute("DELETE FROM dirs WHERE path = ?1", params![path])?;
+        Ok(changes > 0)
+    }
+
+    pub fn import_entries(&mut self, entries: &[(String, u32, DateTime<Utc>)]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut imported = 0;
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO dirs (path, last_access, visits_total) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET
+                    last_access = MAX(last_access, excluded.last_access),
+                    visits_total = visits_total + excluded.visits_total",
+            )?;
+
+            for (path, visits, last_access) in entries {
+                let path = normalize_path(path);
+                if self.config.is_ignored(&path) || !Path::new(&path).is_dir() {
+                    continue;
+                }
+                let visits_val = (*visits).max(1);
+                stmt.execute(params![path, last_access, visits_val])?;
+                imported += 1;
+            }
+        }
+
+        tx.commit()?;
+        self.maintain_size_limit()?;
+        Ok(imported)
+    }
+
     fn calculate_rank(&self, visits: u32, last_access: &DateTime<Utc>, now: &DateTime<Utc>) -> f64 {
-        let age_in_hours = (now.timestamp() - last_access.timestamp()) as f64 / 3600.0;
+        let age_in_hours = ((now.timestamp() - last_access.timestamp()) as f64 / 3600.0).max(0.0);
         let frequency_score = (visits as f64).ln() + 1.0; // Log-scale visit count
-        let recency_score = 1.0 / (age_in_hours + 1.0); // Time decay
+        let half_life = self.config.update_threshold_hours.max(1) as f64; // Hours; never 0 (avoids NaN)
+        let recency_score = half_life / (age_in_hours + half_life); // Half-life time decay
 
         frequency_score * 0.7 + recency_score * 0.3
     }
@@ -390,4 +557,3 @@ impl Database {
         })
     }
 }
-
